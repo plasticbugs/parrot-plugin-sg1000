@@ -1,0 +1,24 @@
+# test/sg/sc3000.desc -- what tools/mame-compare/dump.lua dumps of MAME's
+# SC-3000 each frame, and test/sg/model.c of the plugin's machine. The parts
+# are in the order model.c writes them. sg1000.desc is the same for the
+# SG-1000.
+system sc3000
+magic SGFR
+frames 1800
+pixevery 30
+screen :screen
+regs "Z80" :z80 SP:2 AF:2 BC:2 DE:2 HL:2 IX:2 IY:2 PC:2
+range "cartridge" :z80 program 0x0000 0xBFFF
+range "RAM" :z80 program 0xC000 0xFFFF
+range "video RAM" :tms9918a vram 0x0000 0x3FFF
+item "R0" :tms9918a m_Regs[0] 0 0
+item "R1" :tms9918a m_Regs[1] 0 0
+item "R2" :tms9918a m_Regs[2] 0 0
+item "R3" :tms9918a m_Regs[3] 0 0
+item "R4" :tms9918a m_Regs[4] 0 0
+item "R5" :tms9918a m_Regs[5] 0 0
+item "R6" :tms9918a m_Regs[6] 0 0
+item "R7" :tms9918a m_Regs[7] 0 0
+item "status" :tms9918a m_StatusReg 0 0
+item "SN76489" :sn76489an m_register 0 7 4
+tap psg :z80 io 0x7F 0x7F
