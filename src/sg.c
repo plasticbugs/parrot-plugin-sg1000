@@ -83,7 +83,7 @@ static uint8_t ppi_row(void) { return sg.ppi_ctrl & 0x01 ? 7 : sg.ppi_out[2] & 7
 
 static uint8_t ppi_read(uint8_t p) {
     const uint8_t row = ppi_row();
-    if (row == 7) return pads_read(p);
+    if (row == 7 && (p & 3) < 2) return (uint8_t)(pads_read(p) & (p & 1 ? 0x7F : 0xFF));   // (B's top bit: the tape, silent)
     switch (p & 3) {
     case 0: return sg.ppi_ctrl & 0x10 ? sg.keys[row] : sg.ppi_out[0];
     case 1: return sg.ppi_ctrl & 0x02 ? (uint8_t)(0x70 | (sg.keysb[row] & 0x0F)) : sg.ppi_out[1];

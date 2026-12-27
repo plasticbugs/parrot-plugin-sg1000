@@ -1,22 +1,32 @@
 // SPDX-License-Identifier: MIT
-// Copyright (c) 2026 Parrot Cart
+// Copyright (c) 2026 Parrot Cart contributors
 //
-// SG-1000: SG-1000 plays Sega SG-1000 games with the console's own video chip
-// drawing the picture, sprites and all.
+// SG-1000: Sega SG-1000 games on the ColecoVision, drawn by the console's
+// own video chip.
 //
-// Made by tools/new-plugin.py, with USB game pads, a USB keyboard, a save file
-// on the card and the file the menu opens it with (.sg .sc .zip). It builds
-// and runs as it is, with each feature on the TV, working. YOUR CODE marks
-// where yours goes; take out what you don't want to show. docs/features.md has
-// the features, sdk/firmware/revc/sdk/README.md the SDK.
+// The machine is sg.c: MAME 0.288's SG-1000 (and SC-3000) on the kit's
+// lib/z80. Its video chip is the console's chip, so nothing is drawn here:
+// lib/tms9918's mirror copies the machine's video RAM and registers to the
+// console's, a frame kernel list a TV frame, and the console draws them,
+// sprites and all (references/porting.md, "Machines with the console's
+// chips"). The sound chip is the console's too: what the game last wrote
+// to it goes out once a frame (lib/ay2sn).
 //
-// How a plugin runs. The cart has two cores:
+//   core 1  the SDK's: it serves the frame kernel, which runs one list a
+//           TV frame and reports both controllers (CONTROLLER2)
+//   core 0  this loop: a frame of the machine for each frame the console
+//           starts, then its list
 //
-//   core 1  is the cartridge: it answers every read the console makes,
-//           from a small Z80 program (the SDK's frame kernel) that runs one
-//           list of video and sound writes every TV frame and reports the
-//           controller. cvf_start() starts it; you never touch it again.
-//   core 0  is this file: one loop that never waits for long.
+// Sprites: the console's video chip draws 4 sprites on a line, as the
+// machine's did, so games look as they did on an SG-1000. With the
+// mirror's sprite turns on (lib/tms9918, "More than 4 sprites on a line"),
+// the ones a crowded line leaves out take turns with the others. Off at
+// first; both fire buttons and # held for a second switch them, as in
+// virtualSGM, and /SG-1000/SG1000.SAV keeps the choice.
+//
+// Files: the game is the file the menu opened the plugin with, a .sg, a .sc
+// (an SC-3000's cartridge: it gets that machine and its keyboard) or a zip
+// with one in it. All of it stays in SRAM. An SG-1000 has no BIOS.
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
@@ -24,458 +34,352 @@
 #include "pico/stdlib.h"
 
 #include "cvdiag.h"             // a crash becomes a note on the menu's bottom line
-#include "cvframes.h"           // the console: cvf_*
-#include "font8.h"              // the menu's 8x8 font, ASCII 32-95
+#include "cvframes.h"
+#include "cvinput.h"
+#include "cvplayers.h"
+#include "cvsd.h"
+#include "cvusb.h"
 #include "gbkernel.h"           // made by the build: the frame kernel
-#include "handoff.h"            // made by the build: the ROM that parks the console between firmwares
-#include "cvinput.h"            // player 1: the console's controller and USB pad 1
-#include "cvusb.h"              // the USB port: pads and keyboard
-#include "cvsd.h"               // the card: cvsd_*, and fsro.h's files and folders
+#include "handoff.h"
+#include "swzip.h"
+
+#include "keys.h"
+#include "lists.h"
+#include "screen.h"
+#include "sg.h"
 
 #define NAME "SG-1000"
-#define BY   "Parrot Cart"
+#define HOME "/SG-1000"
 
-// ---- the screen: 24 rows of 28 characters -------------------------------------------------
-// Each thing shown has its row. say() fills a row; picture() shows the rows.
-// The font has capitals, digits and ! # & ' ( ) * + , - . / : ? _ (the rest
-// show as ?).
-enum {
-    ROW_TITLE = 1, ROW_BY = 2, ROW_STICK = 4, ROW_KEYPAD = 5, ROW_STICK2 = 6, ROW_USB = 8,
-    ROW_PAD = 10, ROW_KEY = 17, ROW_TYPED = 18, ROW_SAVE = 19, ROW_FILE = 20,
-    ROW_FILE_SIZE = 21, ROW_RESET = 22,
-};
-#define ROWS 24
-#define COLS 28                 // (the TV cuts the edges: 2 characters each side are left off)
-static char text[ROWS][COLS + 1];
-// (this picture is in one color; these are the console's numbers for them)
-enum { C_BLACK = 1, C_LGREEN = 3, C_LRED = 9, C_LYELLOW = 11, C_GRAY = 14, C_WHITE = 15 };
+static uint8_t rom48[SG_ROM_MAX];
+static uint8_t file[SG_ROM_MAX + 0x400];   // the game's file as read: a ROM (and a copier's header), or a zip
+static uint8_t list[MIRROR_LIST_MAX];
+static size_t list_len;
+static fs_t fs;                         // (static: the file system's structures are big)
+static uint8_t sector[512];
 
-static void __attribute__((format(printf, 3, 4))) say(int row, uint8_t color, const char *fmt, ...) {
-    char s[64];
+// ---- the settings file -------------------------------------------------------------------
+// /SG-1000/SG1000.SAV, 512 bytes: SET_MAGIC, then the sprite turns (1 on, 0
+// off). Read at the start; written a second after the player changes it,
+// and on the way back to the menu if that write hasn't happened yet.
+#define SET_FILE  "SG1000.SAV"
+#define SET_MAGIC "SG1000_1"
+static fs_file_t set_f;
+static bool set_ok, set_dirty, sprite_turns;
+static uint32_t set_changed;            // the frame it changed at
+
+static void settings_write(void) {
+    if (!set_ok || !set_dirty) return;
+    memset(sector, 0, sizeof sector);
+    memcpy(sector, SET_MAGIC, 8);
+    sector[8] = sprite_turns;
+    if (fs_open(&fs, &set_f) == FS_OK) fs_write_sec(&fs, 0, sector);
+    set_dirty = false;
+}
+
+static void settings_start(void) {      // found, or made with the folder; its contents if they are ours
+    static const uint16_t HOME16[] = {'S', 'G', '-', '1', '0', '0', '0'};
+    uint16_t name[16];
+    int n = 0;
+    for (; SET_FILE[n]; n++) name[n] = (uint8_t)SET_FILE[n];
+    fs_file_t dir;
+    bool made;
+    if (fs_mkdir(&fs, "/", HOME16, 7, &dir, &made) != FS_OK || fs_create(&fs, HOME, name, n, 512, &set_f, &made) != FS_OK ||
+        fs_open(&fs, &set_f) != FS_OK)
+        return;
+    set_ok = true;
+    if (!made && cvsd_read(fs_lba(&fs, 0), sector) && !memcmp(sector, SET_MAGIC, 8)) {
+        sprite_turns = sector[8] == 1;
+    } else {                                    // new, or not ours: the defaults, written now
+        set_dirty = true;
+        settings_write();
+    }
+}
+
+// ---- the note --------------------------------------------------------------------------
+static char game_name[16];              // the game's name for the note: the file's, without its extension
+
+static void note(const char *fmt, ...) {
+    static char s[64];
     va_list ap;
     va_start(ap, fmt);
     vsnprintf(s, sizeof s, fmt, ap);
     va_end(ap);
-    int i = 0;
-    for (; i < COLS && s[i]; i++) text[row][i] = s[i] >= 'a' && s[i] <= 'z' ? (char)(s[i] - 32) : s[i];   // the font is upper case
-    text[row][i] = 0;
-    (void)color;
+    s[32] = 0;
+    cvf_note(s);
 }
 
-static void leave_note(const char *s) {
-    cvf_note(s);                // the menu's bottom line when RESET takes the console back (32 characters at most)
-}
-
-// ---- player 1 ---------------------------------------------------------------------------
-static cvin_t in;
-static unsigned presses;
-
-static void player_step(void) {
-    cvin_update(&in);
-    const uint8_t pressed = cvin_pressed(&in);
-    const int key = cvin_key(&in);
-    // YOUR CODE: player 1. in.held (CVIN_UP, CVIN_FIRE_L ...) and in.key
-    // (0-9, CVIN_STAR, CVIN_HASH, -1) are what is down now; pressed and key
-    // what went down since the last step.
-    if (pressed || key >= 0) {
-        presses++;
-        static char note[33];
-        snprintf(note, sizeof note, "SG-1000: %u presses", presses);
-        leave_note(note);
-    }
-    const uint8_t h = in.held;
-    say(ROW_STICK, C_WHITE, "STICK %s%s%s%s FIRE %s%s", h & CVIN_UP ? "UP " : "", h & CVIN_DOWN ? "DOWN " : "",
-        h & CVIN_LEFT ? "LEFT " : "", h & CVIN_RIGHT ? "RIGHT " : "", h & CVIN_FIRE_L ? "L " : "", h & CVIN_FIRE_R ? "R" : "");
-    const char k = in.key < 0 ? '-' : in.key == CVIN_STAR ? '*' : in.key == CVIN_HASH ? '#' : (char)('0' + in.key);
-    say(ROW_KEYPAD, C_WHITE, "KEYPAD %c  PRESSES %u", k, presses);
-}
-
-// ---- player 2: the console's controller 2 -----------------------------------------------
-// The kernel reads it too (parrotcart_frames(... CONTROLLER2) in CMakeLists.txt),
-// which costs 179 Z80 cycles at the start of each list.
-static void player2_step(uint8_t joy, uint8_t fire, uint8_t lines) {
-    // YOUR CODE: player 2. Low means pressed: joy bits 0-3 up, right, down,
-    // left; fire bit 0 the left button, bit 1 the right; the keypad as
-    // cvin_decode_key() reads it (0-9, CVIN_STAR, CVIN_HASH, -1).
-    const int key = cvin_decode_key(lines);
-    const char k = key < 0 ? '-' : key == CVIN_STAR ? '*' : key == CVIN_HASH ? '#' : (char)('0' + key);
-    say(ROW_STICK2, C_WHITE, "PLAYER 2 %s%s%s%s%s%sKEY %c", joy & 1 ? "" : "UP ", joy & 4 ? "" : "DN ",
-        joy & 8 ? "" : "LT ", joy & 2 ? "" : "RT ", fire & 1 ? "" : "L ", fire & 2 ? "" : "R ", k);
-}
-
-// ---- the USB port -----------------------------------------------------------------------
-static void usb_step(void) {
-    const cvusb_mode_t mode = cvusb_mode();
-    say(ROW_USB, mode == CVUSB_HOST || mode == CVUSB_DEVICE ? C_WHITE : C_LYELLOW, "USB %s", cvusb_mode_name(mode));
-}
-
-// ---- USB game pads ----------------------------------------------------------------------
-// Buttons by where they are: S the bottom face button (B on a Nintendo pad),
-// E the right one, W the left, N the top.
-static const char *const BUTTON[GP_BUTTONS] = {"UP", "DN", "LT", "RT", "S", "E", "W", "N", "L", "R",
-                                               "ZL", "ZR", "-", "+", "HOME", "CAP", "L3", "R3"};
-
-static void pads_step(void) {
-    for (int n = 0; n < CVUSB_PAD_MAX; n++) {
-        const int row = ROW_PAD + 3 * n;
-        const char *kind = cvusb_pad_kind(n);
-        gamepad_t p;
-        if (!cvusb_pad(n, &p)) {
-            say(row, C_GRAY, "PAD %d %s", n + 1, kind ? "STARTING" : "-");
-            say(row + 1, C_GRAY, "%s", "");
-            say(row + 2, C_GRAY, "%s", "");
-            continue;
+static void set_game_name(const char *path) {
+    const char *slash = strrchr(path, '/');
+    const char *n = slash ? slash + 1 : path;
+    size_t len = strlen(n);
+    const char *dot = strrchr(n, '.');
+    if (dot && dot != n) len = (size_t)(dot - n);
+    for (size_t i = 1; i + 1 < len; i++)        // "Flicky (Japan)": Flicky
+        if (n[i] == ' ' && (n[i + 1] == '(' || n[i + 1] == '[')) {
+            len = i;
+            break;
         }
-        // YOUR CODE: pad n. p.buttons: the GP_* held (gamepad.h); p.lx, p.ly,
-        // p.rx, p.ry: the sticks, -2048..2047, y up. Pad 1 is player 1 too.
-        char b[64] = "";
-        size_t at = 0;
-        for (int i = 0; i < GP_BUTTONS; i++)
-            if (p.buttons & 1u << i) at += (size_t)snprintf(b + at, sizeof b - at, "%s ", BUTTON[i]);
-        say(row, C_WHITE, "PAD %d %s", n + 1, kind ? kind : "");
-        say(row + 1, C_WHITE, "  %s", at ? b : "-");
-        say(row + 2, C_WHITE, "  L%+5d%+5d R%+5d%+5d", p.lx, p.ly, p.rx, p.ry);
+    if (len > sizeof game_name - 1) len = sizeof game_name - 1;
+    memcpy(game_name, n, len);
+    game_name[len] = 0;
+}
+
+// ---- the plugin's own screen ----------------------------------------------------------------
+static void draw_message(const char *line1, const char *line2) {
+    scr_clear();
+    scr_text(1, 2, 36, NAME, false);
+    scr_text(4, 2, 36, line1, false);
+    scr_text(5, 2, 36, line2, false);
+    scr_show(&sg.vdp);
+}
+
+// ---- the game --------------------------------------------------------------------------------
+static bool ext_is(const char *name, const char *ext) {    // ext in lower case, with its dot
+    const char *dot = strrchr(name, '.');
+    if (!dot || strlen(dot) != strlen(ext)) return false;
+    for (; *ext; dot++, ext++)
+        if ((*dot >= 'A' && *dot <= 'Z' ? *dot | 0x20 : *dot) != *ext) return false;
+    return true;
+}
+
+static uint32_t crc32_of(const uint8_t *p, uint32_t n) {
+    uint32_t c = 0xFFFFFFFFu;
+    while (n--) {
+        c ^= *p++;
+        for (int k = 0; k < 8; k++) c = c >> 1 ^ (0xEDB88320u & (0u - (c & 1)));
     }
+    return ~c;
 }
 
-// ---- the keyboard -----------------------------------------------------------------------
-#define TYPED (COLS - 6)
-static char typed[TYPED + 1];
-static bool any_key;
-
-// Each key as it goes down and up: k->usage is its USB code (0x04 is A,
-// 0x28 Enter: HID's usage table), k->ascii its character on a US keyboard
-// (0 for none, as the arrows), k->mods the modifiers held (CVKEY_SHIFT,
-// CVKEY_CTRL, CVKEY_ALT, CVKEY_GUI).
-static void key_in(const cvkey_t *k) {
-    any_key = true;
-    say(ROW_KEY, C_WHITE, "KEY %02X %c %s %s%s%s%s", k->usage, k->ascii > 32 && k->ascii < 127 ? k->ascii : ' ',
-        k->down ? "DOWN" : "UP", k->mods & CVKEY_SHIFT ? "SHIFT " : "", k->mods & CVKEY_CTRL ? "CTRL " : "",
-        k->mods & CVKEY_ALT ? "ALT " : "", k->mods & CVKEY_GUI ? "GUI" : "");
-    // YOUR CODE: a key
-    if (!k->down) return;
-    size_t n = strlen(typed);
-    if (k->ascii == '\b') {
-        if (n) typed[n - 1] = 0;
-    } else if (k->ascii == '\r') {
-        typed[0] = 0;
-    } else if (k->ascii >= 32 && k->ascii < 127) {
-        if (n == TYPED) memmove(typed, typed + 1, n--);     // the oldest goes
-        typed[n] = k->ascii;
-        typed[n + 1] = 0;
-    }
-    say(ROW_TYPED, C_LGREEN, "TYPED %s", typed);
-}
-
-static void keyboard_step(void) {
-    if (any_key) return;
-    cvusb_status_t s;
-    cvusb_status(&s);
-    say(ROW_KEY, C_GRAY, s.keyboards ? "KEYBOARD: TYPE SOMETHING" : "KEYBOARD -");
-}
-
-// ---- the save file ----------------------------------------------------------------------
-// SAVE_FILE in SAVE_FOLDER, 512 bytes, found or made at the start, and the
-// folder made too if it isn't there. Its layout is yours. Keep SAVE_MAGIC at
-// its start, and change its last character when the layout changes, so a
-// new release can tell an old save. Save as things change (save_write()),
-// and save_on_exit() writes the last changes on the way back to the menu.
-#define SAVE_FOLDER "/SG-1000"
-#define SAVE_FILE   "SG1000.SAV"
-#define SAVE_MAGIC  "SG1000_1"
-typedef struct {
-    char magic[8];
-    uint32_t runs;              // how many times the plugin has started
-    uint32_t left;              // how many times it has gone back to the menu (save_on_exit())
-    // YOUR CODE: what your plugin keeps
-} save_t;
-static save_t save;
-static fs_t fs;                 // the file system's structures are big (an open file's map is 12K): static
-static fs_file_t save_f;
-static bool save_ok;
-static uint8_t sector[512];
-
-// Write `save` to the card, in place. A write takes milliseconds: call it
-// when there is something new to keep, not every step.
-static bool save_write(void) {
-    if (!save_ok) return false;
-    memset(sector, 0, sizeof sector);
-    memcpy(sector, &save, sizeof save);
-    return fs_write_sec(&fs, 0, sector) == FS_OK;
-}
-
-// On the way back to the menu (RESET, the controllers' way back), with the
-// console parked: the last changes. It has CVF_EXIT_MS (3 seconds) before the
-// watchdog reboots into the menu without it, and it doesn't run when the
-// power goes, so save what matters as it changes too.
-static void save_on_exit(void) {
-    save.left++;
-    save_write();
-}
-
-// A folder such as "/GAMES/MINE", one level at a time: found, or made with
-// fs_mkdir() if it isn't there. FS_OK, or why not.
-static int make_folder(const char *path) {
-    char up[64] = "/";                                  // the folder the next level goes in
-    for (const char *p = path; *p;) {
-        if (*p == '/') {
-            p++;
-            continue;
+// The name of zip entry i, from the central directory (swzip gives the
+// entry's bytes but not its name), as the same i counts: "" if it can't be
+// had, or is too long to matter.
+static void zip_name(const uint8_t *z, uint32_t n, int i, char *out, uint32_t max) {
+    out[0] = 0;
+    if (n < 22) return;
+    uint32_t end = n - 22;                      // the end record: the last 22 bytes, or before a comment
+    while (memcmp(z + end, "PK\5\6", 4))
+        if (!end--) return;
+    uint32_t at = z[end + 16] | (uint32_t)z[end + 17] << 8 | (uint32_t)z[end + 18] << 16 | (uint32_t)z[end + 19] << 24;
+    for (;; i--) {
+        if (at > n || n - at < 46 || memcmp(z + at, "PK\1\2", 4)) return;
+        const uint32_t name = z[at + 28] | z[at + 29] << 8, more = (z[at + 30] | z[at + 31] << 8) + (z[at + 32] | z[at + 33] << 8);
+        if (i == 0) {
+            if (name > n - at - 46 || name >= max) return;
+            memcpy(out, z + at + 46, name);
+            out[name] = 0;
+            return;
         }
-        uint16_t name[32];                              // the file system takes names as UTF-16
-        int n = 0;
-        for (; p[n] && p[n] != '/' && n < 32; n++) name[n] = (uint8_t)p[n];
-        fs_file_t dir;
-        bool made;
-        const int r = fs_mkdir(&fs, up, name, n, &dir, &made);
-        if (r != FS_OK) return r;
-        p += n;
-        snprintf(up, sizeof up, "%.*s", (int)(p - path), path);
+        at += 46 + name + more;
     }
-    return FS_OK;
 }
 
-// Once, at the start: the card's start takes a second or so, with the
-// screen standing still.
-static void save_start(void) {
-    const char *why = NULL;
-    if (!cvsd_card_in()) {
-        why = "NO CARD";
-    } else if (!cvsd_init()) {
-        why = "THE CARD DIDN'T START";
-    } else if (fs_mount(&fs, cvsd_read) != FS_OK) {
-        why = "NO FAT OR EXFAT ON THE CARD";
-    } else {
-        fs_set_writer(&fs, cvsd_write);                     // without this the card is read-only
-        uint16_t name[16];                                  // the file system takes names as UTF-16
-        int n = 0;
-        for (; SAVE_FILE[n]; n++) name[n] = (uint8_t)SAVE_FILE[n];
-        bool made;
-        if (make_folder(SAVE_FOLDER) != FS_OK) {
-            why = "NO FOLDER " SAVE_FOLDER;
-        } else if (fs_create(&fs, SAVE_FOLDER, name, n, 512, &save_f, &made) != FS_OK ||   // found, or made with its size
-                   fs_open(&fs, &save_f) != FS_OK) {
-            why = "THE SAVE WON'T OPEN";
-        } else {
-            memcpy(save.magic, SAVE_MAGIC, 8);
-            if (!made && cvsd_read(fs_lba(&fs, 0), sector) && !memcmp(sector, SAVE_MAGIC, 8))
-                memcpy(&save, sector, sizeof save);         // it was there, and it is ours
-            save_ok = true;
-            save.runs++;
-            if (!save_write()) why = "THE SAVE DIDN'T WRITE";
-            cvf_on_exit(save_on_exit);
+// A ROM of size bytes at p (in file[]), called name, into rom48 and the
+// machine. NULL, or what is wrong with it.
+static const char *start_rom(const uint8_t *p, uint32_t size, bool sc) {
+    if ((size & 0x3FFF) == 512) p += 512, size -= 512;     // a copier's header, as MAME skips it
+    if (!size) return "The file is empty.";
+    if (size > SG_ROM_MAX) return "It's bigger than 48K, a cartridge's most.";
+    if (p != rom48) memmove(rom48, p, size);
+    const sg_cart_t cart = sg_cart_for(rom48, size, crc32_of(rom48, size));
+    if (cart == SG_CART_BASIC3 || cart == SG_CART_MUSIC) sc = true;     // these need the keyboard
+    sg_power(rom48, size, cart, sc);
+    return NULL;
+}
+
+// The file the menu opened the plugin with. NULL when its game is ready to
+// run, or what went wrong.
+static const char *load_game(const cvl_t *launch) {
+    fs_file_t f;
+    if (cvsd_open_launched(&fs, launch, true, &f) != FS_OK) return "The card didn't read it.";
+    const uint32_t size = (uint32_t)f.size;
+    if (f.size > sizeof file) return "It's bigger than 48K, a cartridge's most.";
+    for (uint32_t k = 0; k * 512 < size; k++) {
+        cvf_task(time_us_32());
+        const uint32_t lba = fs_lba(&fs, k);
+        if (!lba || !cvsd_read(lba, sector)) return "The card didn't read it.";
+        const uint32_t n = size - k * 512 < 512 ? size - k * 512 : 512;
+        memcpy(file + k * 512, sector, n);
+    }
+    if (size < 4 || memcmp(file, "PK\3\4", 4)) return start_rom(file, size, ext_is(launch->path, ".sc"));
+    // a zip: its first .sg or .sc, or with neither its first .bin
+    swzip_entry_t e;
+    char name[128];
+    for (int pass = 0; pass < 2; pass++)
+        for (int i = 0; swzip_entry(file, size, i, &e); i++) {
+            zip_name(file, size, i, name, sizeof name);
+            const bool sc = ext_is(name, ".sc");
+            if (pass ? !ext_is(name, ".bin") : !sc && !ext_is(name, ".sg")) continue;
+            if (!e.data || !e.usize || e.usize > sizeof rom48) return "Its game isn't 1 to 48K.";
+            if (!swzip_read(&e, rom48)) return "The zip is damaged.";
+            return start_rom(rom48, e.usize, sc);
         }
-    }
-    if (why) say(ROW_SAVE, C_LRED, "SAVE: %s", why);
-    else say(ROW_SAVE, C_WHITE, "SAVE: RUN %lu, %s", (unsigned long)save.runs, SAVE_FILE);
+    return "There's no .sg or .sc file in the zip.";
 }
 
-// ---- the file it was opened with --------------------------------------------------------
-// Pressing A on one of its files (.sg .sc .zip) in the card's folders starts
-// the plugin with that file: the menu puts its path, and where it is on the
-// card, in the launch block (cvlaunch.h). Started from the Plugins page,
-// the block has no path. Open the file with cvsd_open_launched(), not by
-// its path, because a character outside ASCII is ? in the path.
-static fs_t open_fs;            // (static: the file system's structures are big)
-static fs_file_t open_f;
-static uint8_t open_sector[512];
-
-// Once, at the start: the card's start takes a second or so, with the
-// screen standing still.
-static void open_start(void) {
-    const cvl_t *b = cvf_launch();                      // the launch block, or NULL
-    if (!b || !b->path[0]) {
-        say(ROW_FILE, C_GRAY, "FILE -");
-        say(ROW_FILE_SIZE, C_GRAY, "  PICK ONE IN THE MENU");
-        return;
-    }
-    const char *slash = strrchr(b->path, '/');
-    const char *name = slash ? slash + 1 : b->path;
-    say(ROW_FILE, C_WHITE, "FILE %s", name);
-    static char note[33];
-    const int r = cvsd_open_launched(&open_fs, b, false, &open_f);    // false: it won't be written to
-    if (r != FS_OK) {
-        say(ROW_FILE_SIZE, C_LRED, "  %s", r == FS_EIO ? "THE CARD DIDN'T START" : "IT WON'T OPEN");
-        snprintf(note, sizeof note, "Can't open %.21s", name);
-        leave_note(note);
-        return;
-    }
-    // YOUR CODE: read the file. Sector k of it, 512 bytes, is at
-    // fs_lba(&open_fs, k) on the card (0 past its end). Here the first one
-    // is read. For a big file, read a few sectors a pass from the loop, so
-    // the loop keeps turning (the kit's examples/open-file).
-    const bool read = open_f.size == 0 || cvsd_read(fs_lba(&open_fs, 0), open_sector);
-    say(ROW_FILE_SIZE, read ? C_WHITE : C_LRED, "  %lu BYTES%s", (unsigned long)open_f.size, read ? "" : ", A READ FAILED");
-    snprintf(note, sizeof note, "Opened %.25s", name);
-    leave_note(note);
-}
-
-// ---- the step: every TV frame -----------------------------------------------------------
-static void step(void) {
-    player_step();
-    usb_step();
-    pads_step();
-    keyboard_step();
-    // YOUR CODE: your plugin's step
-}
-
-// ---- the picture ------------------------------------------------------------------------
-// The frame kernel sets up Graphics II: 768 names at $1800 say which tile
-// is at each 8x8 place, and each third of the screen has its own 256 tiles:
-// patterns at $0000, colors at $2000, 8 bytes a tile. Here tiles 32-95 are
-// the font, in each third, and a place's name is its character.
+// ---- the controllers -------------------------------------------------------------------------
+// The console's: the stick, the left fire button (button 1), the right one
+// (button 2) and # (Pause). A USB pad's: the d-pad or left stick, the
+// bottom face button (1), the right one (2) and plus (Pause). Pad 1 is
+// player 1 and pad 2 player 2; Select and R, Select and L change that
+// (cvplayers.h). Both work at once.
 //
-// want[] is the video memory the plugin wants and shown[] what the console
-// will hold once the lists sent so far have run. Each frame's list carries
-// as many of the bytes that differ as fit in its time (the kit's examples/frames).
-#define NAMES    0x1800
-#define SPRITES  0x1B00         // (the sprites' tables, to $1FFF: not written)
-#define COLORS   0x2000
-#define VRAM_END 0x3800
-static uint8_t want[VRAM_END], shown[VRAM_END];
+// Both fire buttons and # held for a second (on a pad, the bottom, right and
+// left face buttons) switch the sprite turns, as in virtualSGM. While both
+// fire buttons are held the keypad is the cart's: # doesn't pause, and *
+// is on the way back to the menu.
+static cvplayers_t players;
+static int combo_held;
 
-static void picture_start(void) {
-    for (int third = 0; third < 3; third++)
-        for (int ch = 32; ch < 96; ch++)
-            for (int r = 0; r < 8; r++) {
-                const int i = third * 0x800 + ch * 8 + r;
-                want[i] = font8[ch - 32][r];
-                want[COLORS + i] = 0xF0 | C_BLACK;      // white on black
-                shown[i] = (uint8_t)~want[i];           // what the console has there isn't known: send it
-                shown[COLORS + i] = (uint8_t)~want[COLORS + i];
+static void turns_combo(bool on) {
+    if (!on) {
+        combo_held = 0;
+        return;
+    }
+    if (combo_held < 0 || ++combo_held < 60) return;
+    combo_held = -1;                        // until it's let go
+    sprite_turns = !sprite_turns;
+    set_dirty = true;
+    set_changed = cvf_frames();
+}
+
+static bool key_pause;                      // F12 on a keyboard, held
+
+static void controls(void) {
+    uint8_t joy[2], fire[2], key[2];
+    cvf_input(&joy[0], &fire[0], &key[0]);  // as the console read them at this frame's start: low is pressed
+    cvf_input2(&joy[1], &fire[1], &key[1]);
+    bool pause = key_pause, combo = false;
+    for (int n = 0; n < 2; n++) {
+        const uint8_t j = joy[n], f = fire[n];
+        // up, right, down, left -> up, down, left, right, buttons 1 and 2
+        sg.pad[n] = (uint8_t)(0xC0 | (j & 1) | (j >> 1 & 2) | (j >> 1 & 4) | (j << 2 & 8) | (f & 3) << 4);
+        if (cvin_decode_key(key[n]) == CVIN_HASH) {
+            if (f & 3) pause = true;
+            else combo = true;
+        }
+    }
+    for (int n = 0; n < CVUSB_PAD_MAX; n++) {
+        gamepad_t g;
+        if (!cvusb_pad(n, &g)) continue;
+        const int c = cvplayers_pad(&players, n, &g);
+        const uint32_t b = g.buttons, d = cvusb_pad_dirs(&g);
+        uint8_t down = 0;
+        if (d & GP_UP) down |= 0x01;
+        if (d & GP_DOWN) down |= 0x02;
+        if (d & GP_LEFT) down |= 0x04;
+        if (d & GP_RIGHT) down |= 0x08;
+        if (b & GP_SOUTH) down |= 0x10;
+        if (b & GP_EAST) down |= 0x20;
+        sg.pad[c] &= (uint8_t)~down;
+        if ((b & GP_PLUS) && !(b & GP_MINUS)) pause = true;
+        if ((b & GP_SOUTH) && (b & GP_EAST) && (b & GP_WEST)) combo = true;
+    }
+    sg_pause(pause);
+    turns_combo(combo);
+}
+
+// The keyboard, on an SC-3000. A key pressed and let go within a frame is
+// held for that frame: its release waits for the next.
+static void keyboard(void) {
+    static cvkey_t held;
+    static bool waiting;
+    uint8_t now[8];
+    int n = 0;
+    for (;;) {
+        cvkey_t k;
+        if (waiting) k = held;
+        else if (!cvusb_key(&k)) return;
+        waiting = false;
+        if (k.down) {
+            if (n < 8) now[n++] = k.usage;
+        } else {
+            for (int i = 0; i < n; i++)
+                if (now[i] == k.usage) waiting = true;
+            if (waiting) {
+                held = k;
+                return;
             }
-    memset(shown + NAMES, 0xFF, 768);
-}
-
-// The whole picture, every frame
-static void picture(void) {
-    // YOUR CODE: your picture. This one is the rows of text.
-    for (int r = 0; r < ROWS; r++) {
-        const int n = (int)strlen(text[r]);
-        for (int col = 0; col < 32; col++) {
-            const int i = col - 2;                      // two places each side: the TV cuts the edges
-            const char ch = i >= 0 && i < n ? text[r][i] : ' ';
-            want[NAMES + 32 * r + col] = (uint8_t)(ch >= 32 && ch < 96 ? ch : '?');
         }
+        if (k.usage == KEYS_RESET) key_pause = k.down;
+        else keys_set(k.usage, k.down);
     }
 }
 
-// What each command costs in Z80 cycles (gbkernel.asm's header)
-#define FRAME_T     (262 * 228)
-#define BLANK_T     (70 * 228)
-#define BLANK_LIMIT (BLANK_T - 2000)    // the first part must end inside the blank...
-#define LIST_LIMIT  (FRAME_T - 4000)    // ...and the list well inside the frame
-#define RUN_T       106
-#define PSG_T(n)    (75 + 52 * (n))     // with the ~29 T the sound chip holds the Z80 for at each byte
-#define END_T       54
-static uint8_t list[CVF_LIST_MAX];
-static size_t len;
-static uint32_t cost, cursor;
+// ---- the note while a game runs ---------------------------------------------------------------
+static uint32_t run_lists, late_base, slow_us, slow_window;
 
-// The bytes of want[] that differ from shown[], as runs, until `limit`
-// cycles are used up at per_byte cycles a byte. Everything in a list must
-// be safe to run twice: with nothing new, the console runs the last again.
-static void diff(uint32_t limit, uint32_t per_byte) {
-    for (uint32_t scanned = 0; scanned < VRAM_END;) {
-        if (cursor == SPRITES) cursor = COLORS;
-        const uint32_t i = cursor, end = i < NAMES ? NAMES : i < SPRITES ? SPRITES : VRAM_END;
-        if (want[i] == shown[i]) {
-            cursor = (cursor + 1) % VRAM_END;
-            scanned++;
-            continue;
-        }
-        if (cost + RUN_T + per_byte > limit) return;
-        // a run from here: up to 255 bytes, to the table's end, while the
-        // time lasts, stopping at 4 bytes in a row that are right already
-        uint32_t n = 0, same = 0;
-        while (n < 255 && i + n < end && cost + RUN_T + per_byte * (n + 1) <= limit) {
-            same = want[i + n] == shown[i + n] ? same + 1 : 0;
-            if (same == 4) break;
-            n++;
-        }
-        n -= same == 4 ? 3 : same;                      // not the right ones at its end
-        list[len++] = 1;
-        list[len++] = (uint8_t)i;
-        list[len++] = (uint8_t)(i >> 8 | 0x40);
-        list[len++] = (uint8_t)n;
-        memcpy(list + len, want + i, n);
-        memcpy(shown + i, want + i, n);                 // it will be so, once this list has run
-        len += n;
-        cost += RUN_T + per_byte * n;
-        cursor = (i + n) % VRAM_END;
-        scanned += n;
-    }
+static void leave_run_note(void) {
+    // lists the console ran twice: frames it started, less the lists made (one may be waiting)
+    const uint32_t started = cvf_frames() - late_base;
+    const uint32_t late = started > run_lists + 1 ? started - run_lists - 1 : 0;
+    note("%.12s %luL %lu.%lums%s", game_name, (unsigned long)late, (unsigned long)(slow_us / 1000),
+         (unsigned long)(slow_us / 100 % 10), sprite_turns ? " turns" : "");
 }
 
-// ---- the sound ----------------------------------------------------------------------------
-// The sound chip's ten bytes: tone low, tone high and volume for voices 0
-// to 2, then the noise's volume (a volume's low 4 bits: 0 loudest, 15 off).
-// Every list carries all of them, changed or not. Now and then the console
-// reads a byte from the cart wrong, and a register written only once would
-// keep the wrong value, a drone, until RESET.
-static uint8_t psg[10] = {0x80, 0x00, 0x9F, 0xA0, 0x00, 0xBF, 0xC0, 0x00, 0xDF, 0xFF};   // all off
-
-static void sound(void) {
-    // YOUR CODE: your sound, into psg[]. Make it about as loud as an
-    // ordinary ColecoVision cartridge (docs/testing.md, "How loud").
-    list[len++] = 2;
-    list[len++] = sizeof psg;
-    memcpy(list + len, psg, sizeof psg);
-    len += sizeof psg;
-    cost += PSG_T(sizeof psg);
-}
-
-// ---- the start, and the loop ------------------------------------------------------------
-static void rows_start(void) {
-    say(ROW_TITLE, C_LYELLOW, "%s", NAME);
-    say(ROW_BY, C_GRAY, "BY %s", BY);
-    say(ROW_RESET, C_GRAY, "RESET: BACK TO THE MENU");
-}
-
+// ---- the start, and the loop ------------------------------------------------------------------
 int main(void) {
-    // First thing: the console is parked, waiting for a cartridge to appear.
     static const cvf_config_t cfg = {gbkernel_bin, GBKERNEL_BIN_LEN, handoff_bin, HANDOFF_BIN_LEN};
     cvf_start(&cfg);
     cvd_start();
-    picture_start();
-    cvin_init(&in);
-    leave_note(NAME);
-    rows_start();
-    save_start();
-    open_start();
-    cvusb_start();              // after the kernel's start: a host, for what is plugged into the hub
+    note(NAME);
+    tms_reset(&sg.vdp);
+    lists_init();
+    scr_start(&sg.vdp);
+    cvusb_start();
 
-    // YOUR CODE: set up your plugin here
+    const cvl_t *launch = cvf_launch();
+    const char *err;
+    if (launch && launch->path[0]) {
+        set_game_name(launch->path);
+        err = load_game(launch);        // (the machine powers on when it's all right)
+        cvf_task(time_us_32());
+    } else {
+        err = "Pick a game: a .sg, .sc or .zip file.";
+    }
+    const bool running = !err;
+    if (running) {
+        settings_start();
+        cvf_on_exit(settings_write);
+        cvf_task(time_us_32());
+        note("%.12s", game_name);
+    } else {
+        draw_message(err, "Press RESET for the menu.");
+        if (game_name[0]) note(NAME ": can't play %s", game_name);     // (cut at 32)
+        else note(NAME ": open a game");
+    }
 
-    bool pending = false;       // a list is made and not taken yet
-    uint32_t seen = 0;
+    bool pending = false;
+    uint32_t seen = cvf_frames();
+    late_base = seen;
     for (;;) {
-        const uint32_t t = time_us_32();
-        // Every pass: is the console still on, has RESET been pressed? On
-        // RESET this doesn't return: the cart goes back to the menu.
-        cvf_task(t);
-        cvusb_task();           // every pass: the USB port's work (it never waits)
-        cvkey_t k;
-        while (cvusb_key(&k)) key_in(&k);
-        // Never drop a list: shown[] already counts on it. Offer it until it is taken.
-        if (pending && cvf_publish(list, len)) pending = false;
+        cvf_task(time_us_32());
+        cvusb_task();
+        // never drop a list: the mirror already counts on it
+        if (pending && cvf_publish(list, list_len)) pending = false;
         if (pending || cvf_frames() == seen) continue;
-        seen = cvf_frames();                            // a TV frame has started: make the list for the next
-        uint8_t joy, fire, key;
-        cvf_input(&joy, &fire, &key);                   // the controller, as the console read it this frame
-        cvin_frame(&in, joy, fire, key);
-        cvf_input2(&joy, &fire, &key);                  // controller 2, the same way
-        player2_step(joy, fire, key);
-        step();
-        picture();
-        len = 0;
-        cost = 660;                                     // the kernel's own start of a frame (480, and 179 for controller 2)
-        sound();                                        // the whole sound chip, every list
-        diff(BLANK_LIMIT, 23);                          // the blank part: 23 cycles a byte
-        list[len++] = 0;
-        cost += END_T;
-        diff(LIST_LIMIT, 31);                           // while the picture is drawn: 31
-        list[len++] = 0;
-        pending = true;
+        seen = cvf_frames();                // a TV frame has started: the list for the next
+        if (running) {
+            const uint32_t t0 = time_us_32();
+            if (sg.sc3000) keyboard();
+            controls();
+            if (set_dirty && cvf_frames() - set_changed > 60) settings_write();
+            // the machine's frames for this list: 1, the console's TV being an
+            // NTSC one (a PAL one would need 2 now and then)
+            const int frames = 1;
+            for (int i = 0; i < frames; i++) sg_frame();
+            list_len = lists_make(list, true, sprite_turns);
+            const uint32_t us = time_us_32() - t0;
+            if (us > slow_window) slow_window = us;
+            if (++run_lists % 60 == 0) {    // the note once a second: the slowest frame of the second
+                slow_us = slow_window;
+                slow_window = 0;
+                leave_run_note();
+            }
+        } else {
+            list_len = lists_make(list, false, false);
+        }
+        pending = !cvf_publish(list, list_len);
     }
 }

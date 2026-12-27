@@ -1,0 +1,29 @@
+# test/sg/test.txt -- inputs for the test cartridges (test/carts/sgtest.asm):
+# both controllers, the Pause button, and an SC-3000's keys (carts.sh takes
+# those lines out for an SG-1000). "frame port hex", 1 pressed.
+60 :ctrl1:mspad:JOYPAD 1
+70 :ctrl1:mspad:JOYPAD 2
+80 :ctrl1:mspad:JOYPAD 4
+90 :ctrl1:mspad:JOYPAD 8
+100 :ctrl1:mspad:JOYPAD 10
+110 :ctrl1:mspad:JOYPAD 20
+120 :ctrl1:mspad:JOYPAD 0
+130 :ctrl2:mspad:JOYPAD 1
+140 :ctrl2:mspad:JOYPAD 2
+150 :ctrl2:mspad:JOYPAD 4
+160 :ctrl2:mspad:JOYPAD 8
+170 :ctrl2:mspad:JOYPAD 10
+180 :ctrl2:mspad:JOYPAD 20
+190 :ctrl2:mspad:JOYPAD 0
+200 :NMI 1
+210 :NMI 0
+260 :NMI 1
+300 :NMI 0
+310 :sgexp:sk1100:PA0 4
+320 :sgexp:sk1100:PA3 81
+330 :sgexp:sk1100:PA5 40
+340 :sgexp:sk1100:PA0 0
+350 :sgexp:sk1100:PB0 1
+360 :sgexp:sk1100:PB6 8
+370 :sgexp:sk1100:PA3 0
+380 :sgexp:sk1100:PB6 0

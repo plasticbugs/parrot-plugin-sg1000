@@ -146,34 +146,20 @@ tree() {
 # add what your plugin's log must show, as grep -E patterns:
 # its note ('note "Saved"'), PSG bytes ('psg 9F'), MIDI ('midi 90 3C'). A
 # pattern that starts with ! must not show ('!psg.* F0').
+# The test cartridges (test/carts, sjasmplus), as in test/run.sh
 if wanted sg1000; then
-    run sg1000 "$kit/src" --ms 3000 --script "500:joy=up+fire 900:joy= 1200:key=5 1500:key= 2000:joy=fire2 2300:joy= 2400:joy2=left+fire 2600:joy2= 2700:key2=3 2900:key2="
-    expect 'back to the menu'
+    run sg1000 "$kit/src" --ms 2000
+    expect 'note "SG-1000: open a game"' 'back to the menu'
 fi
-if wanted sg1000-usb; then
-    run sg1000-usb "$kit/src" --ms 4000 --script "2000:pad=south+l 2100:lstick=1500,-900 2200:rstick=-2048,2047 2400:pad=east+up 2600:keydown=0B 2650:keyup=0B 2700:mods=02 2750:keydown=1E 2800:keyup=1E 2850:mods=0 2900:keydown=0C 2950:keyup=0C 3000:keydown=2A 3050:keyup=2A 3800:snap=usb"
-    expect 'usb: the port is a host' 'back to the menu'
-fi
-if wanted sg1000-card; then
-    # The save src/main.c writes as it comes: SAVE_FILE in SAVE_FOLDER, 512 bytes,
-    # SAVE_MAGIC then a run count at byte 8, and its exit function's last
-    # write on the way back. When your plugin saves something else, change
-    # save= and magic=, or check your own file in place of the last line.
-    save='/SG-1000/SG1000.SAV' magic=SG1000_1
-    run sg1000-nocard "$kit/src" --ms 1500
-    expect 'back to the menu'
-    tree "$out/card"     # (no /SG-1000: the plugin makes it)
-    for n in 1 2; do
-        run "sg1000-card-folder-$n" "$kit/src" --card "$out/card" --ms 2500
-        expect 'back to the menu' "on_exit's function"
-    done
-    save_check "$out/card$save" "$magic" 2
-fi
-if wanted sg1000-open; then
+if wanted sg1000-game; then
     tree "$out/card"
-    run sg1000-open-folder "$kit/src" --card "$out/card" --open "/A first file.txt" --ms 2500
-    expect 'back to the menu'
-    same_as sg1000-open picture
+    mkdir -p "$out/card/SG-1000"
+    "$kit/test/carts/make.sh" "$out/carts" >/dev/null
+    cp "$out/carts/castle.sg" "$out/card/SG-1000/Castle test.sg"
+    run sg1000-game "$kit/src" --card "$out/card" --open "/SG-1000/Castle test.sg" --ms 9000 \
+        --script "2000:joy=up+fire 2300:joy= 2400:joy2=left+fire2 2600:joy2= 3000:key=# 3200:key= 3500:key=# 3700:key= 4500:joy=fire+fire2 4600:key=# 6000:key= 6100:joy="
+    expect 'note "Castle test [0-9]+L [0-9.]+ms turns"' 'back to the menu'
+    save_check "$out/card/SG-1000/SG1000.SAV" SG1000_1 1
 fi
 # ---- the examples ----
 # (left out with examples/: tools/new-plugin.py --examples keeps them)

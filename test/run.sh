@@ -330,32 +330,115 @@ b2b_fails() {
 # pattern that starts with ! must not show ('!psg.* F0').
 # card() puts files of yours on a card image too, FILE=/PATH:
 #   card "MS-DOS FAT32:MBRSPUD:fat32" "$out/game.rom=/GAMES/GAME.ROM"
+# The test cartridges (test/carts, sjasmplus): plain.sg, plain.sc and the
+# others, a zip of one, and files that aren't games. SG_GAMES=FOLDER: some
+# of your own games too (sg1000-games).
+sg_carts() {
+    [ -f "$out/carts/bad.zip" ] && return 0
+    "$kit/test/carts/make.sh" "$out/carts" >/dev/null || { echo "  FAIL: test/carts/make.sh"; status=1; return 1; }
+    python3 -I - "$out/carts" <<'PY'
+import sys, zipfile
+d = sys.argv[1] + "/"
+rom = open(d + "castle.sg", "rb").read()
+with zipfile.ZipFile(d + "castle.zip", "w", zipfile.ZIP_DEFLATED) as z:
+    z.writestr("read me.txt", "not the game\n" * 20)
+    z.writestr("A folder/Castle test.SG", rom)
+open(d + "big.sg", "wb").write(bytes(0x10000))
+open(d + "header.sg", "wb").write(bytes(512) + rom)
+with zipfile.ZipFile(d + "bad.zip", "w") as z:
+    z.writestr("read me.txt", "no game here\n")
+PY
+}
+# two runs' lists are the same, one after the other from the first (a zip
+# loads at its own speed, so the runs end at different frames of the game)
+sg_same() { python3 -I - "$out/$1/lists.bin" "$out/$2/lists.bin" <<'PY' || { echo "  FAIL: not $2's lists"; status=1; }
+import sys
+def lists(name):        # test/host/host.c's list_record()
+    d, o, l = open(name, "rb").read(), 0, []
+    while o + 9 <= len(d):
+        n = d[o + 3] | d[o + 4] << 8
+        l.append(d[o + 9:o + 9 + n]); o += 9 + n
+    return l
+a, b = map(lists, sys.argv[1:3])
+n = min(len(a), len(b))
+print("  %d lists the same as %s's" % (n, sys.argv[2].split("/")[-2]) if a[:n] == b[:n] else "  the lists differ")
+sys.exit(a[:n] != b[:n] or n < 60)
+PY
+}
+sg_fat32="MS-DOS FAT32:MBRSPUD"
+
 if wanted sg1000; then
-    PC_END=3000 PC_SCRIPT="500:joy=up+fire 900:joy= 1200:key=5 1500:key= 2000:joy=fire2 2300:joy= 2400:joy2=left+fire 2600:joy2= 2700:key2=3 2900:key2=" \
-        run sg1000 "$kit/src" 'back to the menu'
+    # opened with no game: its own screen says what to do
+    PC_END=2000 run sg1000 "$kit/src" 'note "SG-1000: open a game"' 'back to the menu'
 fi
-if wanted sg1000-usb; then
-    PC_END=4000 PC_SCRIPT="2000:pad=south+l 2100:lstick=1500,-900 2200:rstick=-2048,2047 2400:pad=east+up 2600:keydown=0B 2650:keyup=0B 2700:mods=02 2750:keydown=1E 2800:keyup=1E 2850:mods=0 2900:keydown=0C 2950:keyup=0C 3000:keydown=2A 3050:keyup=2A 3800:snap=usb" \
-        run sg1000-usb "$kit/src" 'usb: the port is a host' 'back to the menu'
+if wanted sg1000-game; then
+    # the test cartridge, with both controllers, # (Pause), then both fire
+    # buttons and # for a second: the sprite turns, kept on the card
+    if sg_carts; then
+        card "$sg_fat32:game" "$out/carts/castle.sg=/SG-1000/Castle test.sg"
+        PC_CARD=$out/card-game.cdr PC_OPEN="/SG-1000/Castle test.sg" PC_END=9000 \
+            PC_SCRIPT="2000:joy=up+fire 2300:joy= 2400:joy2=left+fire2 2600:joy2= 3000:key=# 3200:key= 3500:key=# 3700:key= 4500:joy=fire+fire2 4600:key=# 6000:key= 6100:joy=" \
+            run sg1000-game "$kit/src" 'note "Castle test 0L [0-9.]+ms"' 'note "Castle test 0L [0-9.]+ms turns"' 'back to the menu'
+        card_check game "MS-DOS FAT32" 1 /SG-1000/SG1000.SAV SG1000_1
+        # and again: they start on, and the same keys turn them off
+        PC_CARD=$out/card-game.cdr PC_OPEN="/SG-1000/Castle test.sg" PC_END=5000 \
+            PC_SCRIPT="3000:joy=fire+fire2 3100:key=# 4400:key= 4500:joy=" \
+            run sg1000-again "$kit/src" 'note "Castle test 0L [0-9.]+ms turns"'
+        card_check game "MS-DOS FAT32" 0 /SG-1000/SG1000.SAV SG1000_1
+    fi
 fi
-if wanted sg1000-card; then
-    # The save src/main.c writes as it comes: SAVE_FILE in SAVE_FOLDER, 512 bytes,
-    # SAVE_MAGIC then a run count at byte 8, and its exit function's last
-    # write on the way back. When your plugin saves something else, change
-    # save= and magic=, or check your own file in place of the last line.
-    save='/SG-1000/SG1000.SAV' magic=SG1000_1
-    PC_END=1500 run sg1000-nocard "$kit/src" 'back to the menu'
-    card "MS-DOS FAT32:MBRSPUD:fat32"     # (no /SG-1000: the plugin makes it)
-    for n in 1 2; do
-        PC_CARD=$out/card-fat32.cdr PC_END=2500 run "sg1000-card-$n" "$kit/src" 'back to the menu' "on_exit's function"
-    done
-    card_check fat32 "MS-DOS FAT32" 2 "$save" "$magic"
+if wanted sg1000-zip; then
+    # the same cartridge as a file, in a zip and with a copier's header; no
+    # inputs, so the pictures are the same
+    if sg_carts; then
+        card "$sg_fat32:zip" "$out/carts/castle.sg=/G/one.sg" "$out/carts/castle.zip=/G/two.zip" "$out/carts/header.sg=/G/three.sg"
+        for f in one.sg two.zip three.sg; do
+            PC_CARD=$out/card-zip.cdr PC_OPEN="/G/$f" PC_END=3000 run "sg1000-${f%.*}" "$kit/src" "note \"${f%.*} 0L"
+        done
+        sg_same sg1000-two sg1000-one; sg_same sg1000-three sg1000-one
+    fi
 fi
-if wanted sg1000-open; then
-    card "MS-DOS FAT32:MBRSPUD:fat32"
-    PC_CARD=$out/card-fat32.cdr PC_OPEN="/A first file.txt" PC_END=2500 \
-        run sg1000-open "$kit/src" 'back to the menu'
+if wanted sg1000-pad; then
+    # a USB pad: the d-pad, both buttons, plus (Pause), and Select with R (player 2)
+    if sg_carts; then
+        card "$sg_fat32:pad" "$out/carts/plain.sg=/plain.sg"
+        PC_CARD=$out/card-pad.cdr PC_OPEN="/plain.sg" PC_END=5000 \
+            PC_SCRIPT="0:padkind=hid 0:pad= 2000:pad=south+left 2200:pad= 2500:pad=plus 2700:pad= 3000:pad=minus+r 3200:pad= 3500:pad=east+up" \
+            run sg1000-pad "$kit/src" 'usb: the port is a host' 'note "plain 0L'
+    fi
 fi
+if wanted sg1000-keys; then
+    # an SC-3000 cartridge and a USB keyboard: a, Shift + 1, the arrows, F12 (RESET)
+    if sg_carts; then
+        card "$sg_fat32:keys" "$out/carts/basic3.sc=/basic3.sc"
+        PC_CARD=$out/card-keys.cdr PC_OPEN="/basic3.sc" PC_END=5000 \
+            PC_SCRIPT="2000:keydown=04 2100:keyup=04 2200:mods=02 2250:keydown=1E 2350:keyup=1E 2400:mods=0 2500:keydown=52 2600:keyup=52 3000:keydown=45 3200:keyup=45 4900:keydown=51" \
+            run sg1000-keys "$kit/src" 'usb: the port is a host' 'note "basic3 0L'
+    fi
+fi
+if wanted sg1000-wrong; then
+    # files it can't play: a message, and the menu works
+    if sg_carts; then
+        card "$sg_fat32:wrong" "$out/carts/big.sg=/big.sg" "$out/carts/bad.zip=/bad.zip"
+        for f in big.sg bad.zip; do
+            PC_CARD=$out/card-wrong.cdr PC_OPEN="/$f" PC_END=1500 run "sg1000-${f%.*}" "$kit/src" "can't play ${f%.*}" 'back to the menu'
+        done
+    fi
+fi
+if wanted sg1000-games; then
+    # your games, each for 20 seconds with the fire buttons pressed now and then
+    if [ -n "${SG_GAMES:-}" ]; then
+        find "$SG_GAMES" -type f \( -iname '*.sg' -o -iname '*.sc' -o -iname '*.zip' \) | sort > "$out/games.txt"
+        while IFS= read -r g; do
+            n=$(basename "$g"); id=$(printf '%s' "${n%.*}" | tr -c 'A-Za-z0-9\n' '_')
+            card "$sg_fat32:one" "$g=/SG-1000/$n"
+            PC_CARD=$out/card-one.cdr PC_OPEN="/SG-1000/$n" PC_END=20000 \
+                PC_SCRIPT="3000:joy=fire 3150:joy= 5000:joy=fire 5150:joy= 7000:joy=right+fire 8000:joy=left 9000:joy=up+fire2 10000:joy=down 11000:joy=right 13000:joy=fire2+left 15000:joy=" \
+                run "sg1000-g-$id" "$kit/src" 'note ".* 0L [0-9.]+ms"' '!note ".* [1-9][0-9]*L ' < /dev/null
+        done < "$out/games.txt"
+    fi
+fi
+
 # ---- the examples ----
 # (left out with examples/: tools/new-plugin.py --examples keeps them)
 

@@ -72,8 +72,15 @@ cp "$cart" "$out/cart.sg"
 desc=$here/sg1000.desc
 [ -z "$sc" ] || desc=$here/sc3000.desc
 
-# MAME's side
-"$kit/tools/mame-compare/mame-dump.sh" "$desc" "$out" -roms none -media cart "$out/cart.sg" -frames "$frames" \
+# MAME's side. It takes some 8K cartridges for a kind its SG-1000 doesn't
+# have (by their size) and stops: those it gets as 32K, filled as MAME
+# fills them itself, 8K of zeros after the game and the 16K twice. The
+# comparison of 0000-BFFF still checks them against the file's own.
+if [ "$(wc -c < "$out/cart.sg" | tr -d ' ')" = 8192 ]; then
+    python3 -I -c 'import sys; d = open(sys.argv[1], "rb").read() + bytes(8192); open(sys.argv[2], "wb").write(d + d)' \
+        "$out/cart.sg" "$out/mame.sg"
+else cp "$out/cart.sg" "$out/mame.sg"; fi
+"$kit/tools/mame-compare/mame-dump.sh" "$desc" "$out" -roms none -media cart "$out/mame.sg" -frames "$frames" \
     -pixevery "$pixevery" ${script:+-script "$script"} ${wav:+-wav "$out/mame.wav"} >/dev/null
 # the model's
 "$model" "$out/cart.sg" ${sc:+-sc} -frames "$frames" -dump "$out/model.dump" -pix "$out/model.pix" -taps "$out/model.taps" \
@@ -103,7 +110,7 @@ fi
 
 # the traces
 if [ -n "$tfrom" ]; then
-    "$kit/tools/mame-compare/mame-trace.sh" "$desc" "$out/trace" -roms none -media cart "$out/cart.sg" \
+    "$kit/tools/mame-compare/mame-trace.sh" "$desc" "$out/trace" -roms none -media cart "$out/mame.sg" \
         -from "$tfrom" -frames "$tto" ${script:+-script "$script"} >/dev/null
     "$model" "$out/cart.sg" ${sc:+-sc} -frames "$tto" ${script:+-script "$script"} -trace "$out/trace/model.txt" \
         -tfrom $((tfrom + 1)) -tto $((tto + 1)) -quiet

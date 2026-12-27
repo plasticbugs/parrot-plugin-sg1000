@@ -61,6 +61,7 @@ static uint8_t rom48[SG_ROM_MAX];
 static uint32_t drawing[SCR_H][SCR_W];  // this frame's, as the lines come
 static uint32_t shown[SCR_H][SCR_W];    // the picture pixels() gives
 static uint32_t finished[3][SCR_H][SCR_W];  // the last frames finished, newest first
+static int at = 251;                    // -at LINE: the frame's line (from 244) where the list is made
 static int pixlag = 1;                 // pixels() in frame_done: the picture finished a frame before
 static uint8_t pic[TMS_H][TMS_W];
 static bool pic_ok;                     // pic is the video RAM and registers as they are
@@ -278,7 +279,7 @@ static void psg_stats(void) {
 // picture has part of the change in that picture and all of it in the next,
 // and the console, which gets it all at once, shows it whole. So a console
 // picture is "exact" when it is frame n's to the pixel, "whole" when each
-// line of it is frame n's or frame n + 1's, and "behind" when it has a line
+// line of it is frame n's, n + 1's or n - 1's, and "behind" when it has a line
 // that is neither with video RAM still to send, or "mixed" when it has one
 // with everything sent: a change from the middle of frame n's picture with
 // the sprites of frame n, where the machine showed it with frame n + 1's.
@@ -287,13 +288,26 @@ static bool sent_prev;
 static uint32_t con_exact, con_whole, con_behind, con_run, con_worst, con_worst_at, con_on;
 static uint32_t con_state;              // the mirror had all of the machine's video RAM and registers
 static uint32_t con_hist[8];            // runs of 1, 2, 3 .. pictures behind
-static uint32_t con_prev[TMS_H][TMS_W], mac_prev[TMS_H][TMS_W];
+static uint32_t con_prev[TMS_H][TMS_W], mac_prev[TMS_H][TMS_W], mac_prev2[TMS_H][TMS_W];
 static bool have_prev;
 
 static bool con_line(const uint32_t mac[TMS_W], int y) { return !memcmp(con_prev[y], mac, sizeof con_prev[0]); }
 
-static void console_check(const mirror_t *m, const tms_t *t) {
+static uint32_t con_now[TMS_H][TMS_W];
+static bool sent_now;
+
+static void console_take(const mirror_t *m, const tms_t *t) {     // the console's picture with this list run
     static uint8_t cpic[TMS_H][TMS_W];
+    const bool on = m->reg[1] & 0x40;
+    if (on) tms_picture(m->vram, m->reg, cpic);
+    for (int y = 0; y < TMS_H; y++)
+        for (int x = 0; x < TMS_W; x++) con_now[y][x] = PALETTE[on ? cpic[y][x] : m->reg[7] & 15];
+    sent_now = !m->backlog && !((t->reg[1] ^ m->reg[1]) & 0x40);
+    con_on += on;
+    con_state += sent_now;
+}
+
+static void console_check(void) {       // F: the machine's picture is drawn
     static uint32_t mac[TMS_H][TMS_W];
     for (int y = 0; y < TMS_H; y++) memcpy(mac[y], &drawing[y + 40 - TOP][12], sizeof mac[0]);
     if (have_prev) {                    // the frame before's, now that this one's lines are known too
@@ -301,15 +315,12 @@ static void console_check(const mirror_t *m, const tms_t *t) {
         for (int y = 0; y < TMS_H; y++) {
             const bool now = con_line(mac_prev[y], y);
             exact &= now;
-            whole &= now || con_line(mac[y], y);
+            whole &= now || con_line(mac[y], y) || con_line(mac_prev2[y], y);
         }
         con_exact += exact;
         con_whole += !exact && whole;
-        if (exact || whole) {
-            if (con_run) con_hist[con_run < 8 ? con_run - 1 : 7]++;
-            con_run = 0;
-        } else if (sent_prev) {
-            con_mixed++;
+        if (exact || whole || sent_prev) {
+            con_mixed += !exact && !whole;
             if (con_run) con_hist[con_run < 8 ? con_run - 1 : 7]++;
             con_run = 0;
         } else {
@@ -317,22 +328,18 @@ static void console_check(const mirror_t *m, const tms_t *t) {
             if (++con_run > con_worst) con_worst = con_run, con_worst_at = frame_no - 1;
         }
     }
-    const bool on = m->reg[1] & 0x40;
-    if (on) tms_picture(m->vram, m->reg, cpic);
-    for (int y = 0; y < TMS_H; y++)
-        for (int x = 0; x < TMS_W; x++) con_prev[y][x] = PALETTE[on ? cpic[y][x] : m->reg[7] & 15];
+    memcpy(con_prev, con_now, sizeof con_prev);
+    memcpy(mac_prev2, mac_prev, sizeof mac_prev);
     memcpy(mac_prev, mac, sizeof mac);
+    sent_prev = sent_now;
     have_prev = true;
-    con_on += on;
-    sent_prev = !m->backlog && !((t->reg[1] ^ m->reg[1]) & 0x40);
-    con_state += sent_prev;
 }
 
 // ---- the controllers ----------------------------------------------------------------------
 static void event(const char *name, unsigned v) {
     if (!strcmp(name, ":ctrl1:mspad:JOYPAD")) sg.pad[0] = (uint8_t)~v;
     else if (!strcmp(name, ":ctrl2:mspad:JOYPAD")) sg.pad[1] = (uint8_t)~v;
-    else if (!strcmp(name, ":NMI")) sg_pause(!v);       // MAME has the NMI at the button's release
+    else if (!strcmp(name, ":NMI")) sg_pause(sg.sc3000 ? v : !v);  // MAME has an SG-1000's at the button's release
     else if (!strncmp(name, ":sgexp:sk1100:PA", 16) && name[16] >= '0' && name[16] < '8') sg.keys[name[16] - '0'] = (uint8_t)~v;
     else if (!strncmp(name, ":sgexp:sk1100:PB", 16) && name[16] >= '0' && name[16] < '8') sg.keysb[name[16] - '0'] = (uint8_t)~v;
     else {
@@ -409,6 +416,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "-pix")) pix_path = v, i++;
         else if (!strcmp(a, "-pixevery")) pixevery = (uint32_t)strtoul(v, NULL, 0), i++;
         else if (!strcmp(a, "-pixlag")) pixlag = atoi(v) & 3, i++;
+        else if (!strcmp(a, "-at")) at = atoi(v), i++;
         else if (!strcmp(a, "-trace")) trace_path = v, i++;
         else if (!strcmp(a, "-tfrom")) tfrom = (uint32_t)strtoul(v, NULL, 0), i++;
         else if (!strcmp(a, "-tto")) tto = (uint32_t)strtoul(v, NULL, 0), i++;
@@ -462,7 +470,7 @@ int main(int argc, char **argv) {
         for (int i = 0; i < 262; i++) {
             sg_run_to((uint64_t)((start + (u128)i * LINE + 37 * PIX) / CYCLE));
             draw_line((244 + i) % 262);
-            if (i == 251 && lists) {    // F: the plugin's list for this frame, the machine's sound now and the mirror
+            if (i == at && lists) {    // the plugin's list for this frame, the machine's sound now and the mirror
                 uint8_t psg[AY2SN_OUT_MAX];
                 const int np = sg_sound(psg);
                 psg_stats();
@@ -473,9 +481,10 @@ int main(int argc, char **argv) {
                 if (mirror.bytes > most_bytes) most_bytes = mirror.bytes;
                 behind += mirror.backlog != 0;
                 sprite_stats(&sg.vdp, &mirror);
-                console_check(&mirror, &sg.vdp);
+                console_take(&mirror, &sg.vdp);
                 if (cpix && pixevery && frame_no % pixevery == 0) console_picture(cpix, &mirror);
             }
+            if (i == 251 && lists) console_check();
         }
         sg_run_to((uint64_t)((start + FRAME) / CYCLE));   // frame_done
         memmove(finished[1], finished[0], 2 * sizeof finished[0]);

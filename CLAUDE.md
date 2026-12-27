@@ -51,3 +51,9 @@ python3 .claude/skills/parrot-cart-plugin/scripts/check-release.py         # bef
 - Don't tag, push, make releases or open issues for the user unless they
   ask. Get everything ready and give them the commands.
 - Run MAME headless only, the way `tools/mame-replay.sh` does.
+
+## This plugin
+
+- `src/sg.c` is the machine, `src/lists.c` makes each frame's list, `src/main.c` is the rest.
+- Change the machine only with `test/sg/carts.sh` (and `test/sg/all.sh` on your own games) still identical to MAME.
+- Never put a game, or a picture of one, in this repository.
