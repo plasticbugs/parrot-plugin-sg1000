@@ -4,7 +4,7 @@
 # With it, they are built and must be the same as those. After a change to
 # sgtest.asm: BUILT=skip test/carts/make.sh DIR, and put DIR's files in built.zip.
 set -e
-here=$(cd "$(dirname "$0")" && pwd)
+here=$(cd "$(dirname "$0")" && { pwd -W 2>/dev/null || pwd; })      # (-W: Git Bash, a path Windows programs can read)
 out=$1
 mkdir -p "$out"
 if ! command -v sjasmplus >/dev/null 2>&1; then
